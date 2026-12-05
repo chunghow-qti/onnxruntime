@@ -230,10 +230,13 @@ Status PagedAttention<T, TCACHE>::ComputeInternal(OpKernelContext* context) cons
   const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
   const Tensor* position_ids = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* tree_parent_ids = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
 
   auto& device_prop = GetDeviceProp();
 
   if (rel_query != nullptr) {
+    ORT_RETURN_IF(tree_parent_ids != nullptr,
+                  "PagedAttention relative-bias path does not support tree_parent_ids");
     ORT_RETURN_IF_NOT((std::is_same_v<T, BFloat16> &&
                        (std::is_same_v<TCACHE, BFloat16> || std::is_same_v<TCACHE, MLFloat16> ||
                         std::is_same_v<TCACHE, int8_t>)),
@@ -443,6 +446,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   const Tensor* q_clip_scale = context->InputCount() > 20 ? context->Input<Tensor>(20) : nullptr;
   const Tensor* r_clip_scale = context->InputCount() > 21 ? context->Input<Tensor>(21) : nullptr;
   const Tensor* position_ids = context->InputCount() > 22 ? context->Input<Tensor>(22) : nullptr;
+  const Tensor* tree_parent_ids = context->InputCount() > 23 ? context->Input<Tensor>(23) : nullptr;
 
   auto& device_prop = GetDeviceProp();
   PagedAttentionParameters parameters;
@@ -519,6 +523,10 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   if (do_rotary_ && (cos_cache == nullptr || sin_cache == nullptr)) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "cos_cache and sin_cache must be passed to PagedAttention when do_rotary = 1");
+  }
+  if (tree_parent_ids != nullptr) {
+    ORT_RETURN_IF_NOT(tree_parent_ids->Shape() == TensorShape({parameters.token_count}),
+                      "PagedAttention: tree_parent_ids must have shape [num_tokens]");
   }
 
   // Set output tensor shapes. In LATENT mode the output head width is v_head_size, so it is
@@ -752,6 +760,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   // block_table.shape[1] * block_size cached tokens. Those are valid but loose, so they cost some
   // empty thread blocks rather than correctness.
   const bool has_metadata_bounds = attention_metadata != nullptr;
+  bool kv_append_only = false;
   int max_query_len_bound = parameters.token_count;
   int max_kv_len_bound = max_kv_len_capacity;
   int max_kv_len_lower_bound = 0;
@@ -759,8 +768,12 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
     const int* metadata = attention_metadata->Data<int>();
     const int metadata_query_bound = metadata[0];
     const int metadata_kv_bound = metadata[1];
-    const int metadata_kv_lower_bound =
+    int metadata_kv_lower_bound =
         attention_metadata->Shape().Size() == 3 ? metadata[2] : 0;
+    if (metadata_kv_lower_bound == -2 && !parameters.is_causal) {
+      kv_append_only = true;
+      metadata_kv_lower_bound = 0;
+    }
     if (metadata_query_bound < 0 || metadata_kv_bound < 0 || metadata_kv_lower_bound < 0) {
       return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                              "PagedAttention: 'attention_metadata' entries must be non-negative, got [",
@@ -808,8 +821,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
       (parameters.block_size % kXqaTokensPerPage) == 0;
   const bool native_spec_xqa_eligible =
-      enable_native_xqa_ && has_metadata_bounds && kIsNativeSpecXqaCache && device_prop.major >= 8 &&
-      parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
+      (enable_native_xqa_ || tree_parent_ids != nullptr) && has_metadata_bounds && kIsNativeSpecXqaCache &&
+      device_prop.major >= 8 && parameters.softcap == 0.0f && parameters.head_size == 256 && group_size == 6 &&
       (parameters.block_size % kXqaTokensPerPage) == 0;
   const bool is_fp8_cache = IsFp8CacheType<TCACHE>();
   const auto is_supported_quant_type = [](KVQuantizationType t) {
@@ -852,18 +865,25 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
        (parameters.head_size == 128 && group_size == 6));
   const bool bf16_int4_spec_xqa_eligible =
       int4_xqa_eligible && std::is_same_v<T, BFloat16> && parameters.head_size == 128;
+  const int spec_dec_max_query_len = (tree_parent_ids != nullptr) ? 32 : 8;
+  const bool tree_spec_dec_window =
+      tree_parent_ids != nullptr &&
+      (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= 32) : true);
   const bool xqa_spec_dec_candidate =
       decode_eligible && has_metadata_bounds && per_channel_k_on_xqa &&
+      (tree_parent_ids == nullptr || parameters.local_window_size <= 0) &&
       ((quantized_xqa_eligible && std::is_same<T, MLFloat16>::value && group_size == 6) ||
        bf16_int8_spec_xqa_eligible || bf16_int4_spec_xqa_eligible ||
        (native_spec_xqa_eligible && group_size == 6)) &&
       ((parameters.head_size == 256) ||
        (parameters.head_size == 128 && parameters.is_causal &&
         (kIsInt8Cache || bf16_int4_spec_xqa_eligible))) &&
-      max_query_len_bound > 1 && max_query_len_bound <= 8;
+      max_query_len_bound > 1 && max_query_len_bound <= spec_dec_max_query_len;
   const bool portable_spec_dec_candidate =
-      has_metadata_bounds && max_query_len_bound > 1 && max_query_len_bound <= 16 &&
-      (std::is_same_v<TCACHE, uint8_t> || (kIsQuantizedCache && !xqa_spec_dec_candidate));
+      (has_metadata_bounds ? (max_query_len_bound > 1 && max_query_len_bound <= spec_dec_max_query_len)
+                           : (tree_parent_ids != nullptr)) &&
+      (std::is_same_v<TCACHE, uint8_t> || (kIsQuantizedCache && !xqa_spec_dec_candidate) ||
+       (tree_spec_dec_window && !xqa_spec_dec_candidate));
   const bool cudnn_paged_enabled =
       enable_cudnn_paged_ || (auto_enable_cudnn_paged_ && device_prop.major >= 9);
   const bool cudnn_paged_eligible =
@@ -907,7 +927,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       ((decode_shaped && (kIsQuantizedCache || fp16_xqa_eligible || !flash_eligible)) ||
        xqa_spec_dec_candidate || portable_spec_dec_candidate);
   bool use_flash_attention = flash_eligible && !use_paged_decode && !use_cudnn_paged;
-  const bool use_memory_efficient_attention =
+  bool use_memory_efficient_attention =
       mea_eligible && !use_paged_decode && !use_cudnn_paged;
 
   const bool use_int8_paged_prefill =
@@ -965,7 +985,8 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   //
   // During graph capture, static capacity bounds replace an otherwise-required readback. Optional
   // attention_metadata can tighten those bounds, but correctness and capture never require it.
-  const bool needs_readback = !has_metadata_bounds && (needs_dense_kv || xqa_candidate);
+  const bool needs_readback =
+      !has_metadata_bounds && (needs_dense_kv || xqa_candidate || tree_parent_ids != nullptr);
   const bool perform_readback =
       needs_readback && !onnxruntime::llm::common::isCapturing(cuda_stream);
 
@@ -1028,6 +1049,11 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
       return ORT_MAKE_STATUS(ONNXRUNTIME, FAIL,
                              "PagedAttention: total_kv_tokens is not positive (", total_kv_tokens,
                              ") for non-empty input.");
+    }
+    if (tree_parent_ids != nullptr && max_query_len > 32) {
+      return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
+                             "PagedAttention: tree_parent_ids without attention_metadata requires max_query_len <= 32, got ",
+                             max_query_len);
     }
   }
 
@@ -1093,18 +1119,35 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   // native XQA is opted in on a bf16 cache with head_size=256 / group_size=6 and max_query_len=1
   // (native_spec_xqa_eligible is a shape gate and stays true regardless of query length).
   if (!use_xqa_decode && !use_cudnn_paged && (fp16_xqa_eligible || native_spec_xqa_eligible) &&
-      !kIsQuantizedCache && flash_eligible) {
+      !tree_spec_dec_window && !kIsQuantizedCache && flash_eligible) {
     use_paged_decode = false;
     use_flash_attention = true;
   }
-  DUMP_STRING("Backend = ", use_latent_attention  ? "latent"
-                            : use_xqa_decode      ? "paged decode (XQA)"
-                            : use_cudnn_paged     ? "cuDNN paged SDPA"
-                            : use_paged_decode    ? "paged decode"
-                            : use_flash_attention ? "flash attention"
-                                                  : "memory efficient attention");
+  if (tree_parent_ids != nullptr && !kv_append_only && max_query_len > 1 &&
+      !use_paged_decode && !use_xqa_decode && !use_xqa_spec_dec) {
+    return ORT_MAKE_STATUS(
+        ONNXRUNTIME, INVALID_ARGUMENT,
+        "PagedAttention: tree_parent_ids with max_query_len > 1 requires PagedXqaSpecDec or the paged decode backend "
+        "(max_query_len <= 32).");
+  }
+  if (kv_append_only) {
+    use_cudnn_paged = false;
+    use_paged_decode = false;
+    use_xqa_decode = false;
+    use_xqa_spec_dec = false;
+    use_flash_attention = false;
+    use_memory_efficient_attention = false;
+  }
+  DUMP_STRING("Backend = ", kv_append_only         ? "kv append only"
+                            : use_latent_attention ? "latent"
+                            : use_xqa_decode       ? "paged decode (XQA)"
+                            : use_cudnn_paged      ? "cuDNN paged SDPA"
+                            : use_paged_decode     ? "paged decode"
+                            : use_flash_attention  ? "flash attention"
+                                                   : "memory efficient attention");
 
-  if (!use_latent_attention && !use_paged_decode && !use_flash_attention && !use_memory_efficient_attention && !use_cudnn_paged) {
+  if (!kv_append_only && !use_latent_attention && !use_paged_decode && !use_flash_attention &&
+      !use_memory_efficient_attention && !use_cudnn_paged) {
     return ORT_MAKE_STATUS(ONNXRUNTIME, INVALID_ARGUMENT,
                            "PagedAttention requires FlashAttention (sm>=80, fp16/bf16, block_size a multiple of ",
                            flash_min_block_size, " for head_size ", parameters.head_size,
@@ -1180,7 +1223,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   ORT_UNUSED_PARAMETER(max_kv_len_lower_bound);
 #endif
 
-  if (needs_dense_kv) {
+  if (!kv_append_only && needs_dense_kv) {
     const size_t gather_elems = static_cast<size_t>(total_kv_tokens) *
                                 gathered_num_heads * parameters.head_size;
     gathered_key_buffer = GetScratchBuffer<void>(sizeof(T) * gather_elems, GetComputeStream(context));
@@ -1280,7 +1323,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
   }
 
 #if USE_MEMORY_EFFICIENT_ATTENTION
-  if (use_memory_efficient_attention) {
+  if (!kv_append_only && use_memory_efficient_attention) {
     if (MemoryEfficientAttentionParams::need_workspace(parameters.head_size, sizeof(T) == sizeof(float))) {
       // MEA output accumulator is float32 regardless of input dtype (see GQA pattern at
       // group_query_attention.cc:482); use sizeof(float), not sizeof(T).
@@ -1412,6 +1455,7 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
     data.xqa_k_scale_norm = reinterpret_cast<float*>(xqa_k_scale_norm_buffer.get());
     data.xqa_spec_dec_mask = reinterpret_cast<uint32_t*>(xqa_spec_dec_mask_buffer.get());
   }
+  data.tree_parent_ids = tree_parent_ids == nullptr ? nullptr : tree_parent_ids->Data<int32_t>();
   if (use_memory_efficient_attention && fmha_buffer != nullptr) {
     data.fmha_buffer = reinterpret_cast<CudaT*>(fmha_buffer.get());
   }
@@ -1425,6 +1469,17 @@ Status PagedAttention<T, TCACHE>::ComputeStandard(OpKernelContext* context) cons
     data.cudnn_scale = cudnn_scale;
     data.cudnn_debug_info = kernel_options_->AllowDebugInfo();
     data.cudnn_seqlens_kv = reinterpret_cast<int*>(cudnn_seqlens_kv_buffer.get());
+  }
+
+  if (kv_append_only) {
+    CudaT* unused_q = nullptr;
+    ORT_RETURN_IF_ERROR((PreparePagedAttentionQueryAndCache<CudaT, CudaTCache>(
+        device_prop, ort_stream.get(), parameters, data,
+        &unused_q, nullptr, nullptr, nullptr, nullptr)));
+    if (output->SizeInBytes() > 0) {
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(output->MutableDataRaw(), 0, output->SizeInBytes(), cuda_stream));
+    }
+    return Status::OK();
   }
 
   cublasHandle_t cublas = GetCublasHandle(context);

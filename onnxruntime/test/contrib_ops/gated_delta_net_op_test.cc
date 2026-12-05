@@ -3600,7 +3600,7 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
   Inputs in = MakeInputs(g, 81);
   OpTester test("GatedDeltaNet", 1, onnxruntime::kMSDomain);
   Options options;
-  options.state_update_capacity = 9;
+  options.state_update_capacity = 33;
   AddCommonAttrs(test, options);
   test.AddInput<MLFloat16>("query", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.q));
   test.AddInput<MLFloat16>("key", {g.total_tokens, g.hq, g.dk}, ToFloat16(in.k));
@@ -3616,11 +3616,11 @@ TEST(GatedDeltaNetTest, StateUpdateCapacityIsBounded) {
                             std::vector<MLFloat16>(static_cast<size_t>(g.total_tokens) * g.hv * g.dv));
   test.AddOutput<float>("final_state", {g.batch, g.hv, g.dv, g.dk},
                         std::vector<float>(in.state0.size()));
-  const int64_t width = 9 * (g.hv + g.hq * g.dk + g.hv * g.dv);
+  const int64_t width = 33 * (g.hv + g.hq * g.dk + g.hv * g.dv);
   test.AddOutput<float>("state_update", {g.batch, width},
                         std::vector<float>(static_cast<size_t>(g.batch) * width));
   test.Run(OpTester::ExpectResult::kExpectFailure,
-           "state_update_capacity must be in [0, 8]");
+           "state_update_capacity must be in [0, 32]");
 }
 
 // The plan decision is pure host code, so the consumer-Blackwell shared-memory budget can

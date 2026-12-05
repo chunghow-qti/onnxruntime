@@ -97,6 +97,7 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   const Tensor* base_state_update_tensor = context->InputCount() > 10 ? context->Input<Tensor>(10) : nullptr;
   const Tensor* pending_state_update_tensor = context->InputCount() > 11 ? context->Input<Tensor>(11) : nullptr;
   const Tensor* pending_count_tensor = context->InputCount() > 12 ? context->Input<Tensor>(12) : nullptr;
+  const Tensor* tree_parent_ids_tensor = context->InputCount() > 13 ? context->Input<Tensor>(13) : nullptr;
 
   ORT_RETURN_IF_NOT(input_tensor != nullptr, "input is required");
   ORT_RETURN_IF_NOT(weight_tensor != nullptr, "weight is required");
@@ -254,6 +255,12 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
   }
   ORT_RETURN_IF(use_extended && previous_mask_tensor != nullptr,
                 "VarlenCausalConvWithState previous_mask is not supported with extended conv features");
+  if (tree_parent_ids_tensor != nullptr) {
+    ORT_RETURN_IF(use_extended || kernel_delta_tensor != nullptr || dilation_ != 1 || kernel_size > 8,
+                  "VarlenCausalConvWithState tree_parent_ids requires basic mode with dilation=1 and kernel_size<=8");
+    ORT_RETURN_IF_NOT(tree_parent_ids_tensor->Shape() == TensorShape({total_tokens_64}),
+                      "VarlenCausalConvWithState tree_parent_ids must have shape (", total_tokens_64, ")");
+  }
 
   Tensor* output_tensor = context->Output(0, input_shape);
   Tensor* final_state_tensor = context->Output(1, final_state_shape);
@@ -324,7 +331,8 @@ Status VarlenCausalConvWithState<T>::ComputeInternal(OpKernelContext* context) c
       previous_mask_tensor ? reinterpret_cast<const CudaT*>(previous_mask_tensor->Data<T>()) : nullptr,
       projected_taps, groups, group_size_, delta_offset_, ext_ptr,
       pending_state_update_tensor ? reinterpret_cast<const CudaT*>(pending_state_update_tensor->Data<T>()) : nullptr,
-      pending_count_tensor ? pending_count_tensor->Data<int32_t>() : nullptr);
+      pending_count_tensor ? pending_count_tensor->Data<int32_t>() : nullptr,
+      tree_parent_ids_tensor ? tree_parent_ids_tensor->Data<int32_t>() : nullptr);
 }
 
 }  // namespace cuda

@@ -2433,6 +2433,13 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "Optional 1D int64 position IDs [num_tokens] for log-temperature scaling.",
                "TI64",
                OpSchema::Optional)
+        .Input(23,
+               "tree_parent_ids",
+               "Optional 1D int32 tensor [num_tokens] specifying local tree parent index in [-1, q_len) "
+               "within each sequence for speculative tree verification (up to 32 tokens per tree row), "
+               "or -2 for standard linear masking.",
+               "S",
+               OpSchema::Optional)
         .Output(0,
                 "output",
                 "2D output tensor with shape (num_tokens, num_heads * v_head_size), which is "
@@ -5494,7 +5501,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               static_cast<int64_t>(1))
         .Attr("state_update_capacity",
               "Static number of compact contiguous-prefix transition values to expose per request. "
-              "Valid range is [0, 8]. capture_count is required exactly when this is positive.",
+              "Valid range is [0, 32]. capture_count is required exactly when this is positive.",
               AttributeProto::INT,
               static_cast<int64_t>(0))
         .Attr("group_size",
@@ -5586,6 +5593,12 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
                "pending_count",
                "Optional device int32 tensor with shape (batch_size): number of leading pending_state_update "
                "slots to apply per request. Required exactly when pending_state_update is present.",
+               "M", OpSchema::Optional)
+        .Input(13,
+               "tree_parent_ids",
+               "Optional device int32 tensor with shape (total_tokens): local parent index in [-1, q_len) "
+               "within each sequence for speculative tree verification (up to 32 tokens per tree row), "
+               "or -2 for standard linear order.",
                "M", OpSchema::Optional)
         .Output(0,
                 "output",
@@ -6249,7 +6262,7 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
               "default 64 retains recurrent execution. Default 64.",
               AttributeProto::INT, static_cast<int64_t>(64))
         .Attr("state_update_capacity",
-              "Capacity C for compact contiguous-prefix transition capture, in [0, 8]. "
+              "Capacity C for compact contiguous-prefix transition capture, in [0, 32]. "
               "0 (default) disables compact state-update outputs.",
               AttributeProto::INT, static_cast<int64_t>(0))
         .Input(0, "query", "Query or packed QKV, shaped as described above.", "T")
@@ -6295,6 +6308,11 @@ ONNX_MS_OPERATOR_SET_SCHEMA(
         .Input(12, "pending_count",
                "Number of leading pending transitions to fold into initial_state for each request, shape "
                "(batch_size). Clamped on device to [0, state_update_capacity].",
+               "TI", OpSchema::Optional)
+        .Input(13, "tree_parent_ids",
+               "Optional device int32 tensor with shape (total_tokens): local parent index in [-1, q_len) "
+               "within each sequence for speculative tree verification (up to 32 tokens per tree row), "
+               "or -2 for standard linear order.",
                "TI", OpSchema::Optional)
         .Output(0, "output",
                 "Output, shape (total_tokens, max(num_heads_q, num_heads_v), head_size_v)", "T")
