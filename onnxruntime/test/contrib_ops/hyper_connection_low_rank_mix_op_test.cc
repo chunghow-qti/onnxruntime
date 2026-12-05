@@ -13,6 +13,7 @@
 #include "test/common/tensor_op_test_utils.h"
 #include "test/providers/provider_test_utils.h"
 #include "test/util/include/default_providers.h"
+#include "test/util/include/scoped_env_vars.h"
 
 namespace onnxruntime::test {
 namespace {
@@ -227,6 +228,25 @@ TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank320) {
       RunTest<BFloat16>(rows, 4, 2560, 320, prologue, true, kBf16Tol, 37);
       RunTest<MLFloat16>(rows, 4, 2560, 320, prologue, true, kFp16Tol, 53);
     }
+  }
+}
+
+TEST(HyperConnectionLowRankMixTest, FusedBFloat16DecodeShapeRank256) {
+  // rows == 8 BFloat16 with (hidden, rank) = (2048, 256) must dispatch the Tensor-Core TC8 kernels (Qwen4-35B-A3B).
+  // ORT_TEST_ONLY_HC_REQUIRE_TC8=1 fails the op if the TC8 specialization is skipped and falls back.
+  ScopedEnvironmentVariables env_vars({{"ORT_TEST_ONLY_HC_REQUIRE_TC8", "1"}});
+  for (bool prologue : {false, true}) {
+    for (bool request_streams_out : {true, false}) {
+      RunTest<BFloat16>(8, 4, 2048, 256, prologue, request_streams_out, kBf16Tol, prologue ? 59 : 61);
+    }
+  }
+}
+
+TEST(HyperConnectionLowRankMixTest, FusedDecodeShapeRank256Fallback) {
+  // Separate fallback coverage for (2048, 256): non-8 row count (BF16) and Float16 do not use the BF16 TC8 kernel.
+  for (bool prologue : {false, true}) {
+    RunTest<BFloat16>(7, 4, 2048, 256, prologue, true, kBf16Tol, prologue ? 67 : 71);
+    RunTest<MLFloat16>(8, 4, 2048, 256, prologue, true, kFp16Tol, prologue ? 73 : 79);
   }
 }
 
