@@ -279,6 +279,74 @@ TEST_F(QMoESessionControllerRunTest, PendingWarmupTrimIsConsumedOnlyByTheSession
   EXPECT_FALSE(controller_.ConsumeWarmupTouchedHostPages());
 }
 
+TEST_F(QMoESessionControllerRunTest, SharedExpertBridgeDeferConsumeFlushDropAndErrors) {
+  struct EventLog {
+    struct Call {
+      int id;
+      cudaStream_t stream;
+      int trigger;
+    };
+    std::vector<Call> calls;
+    int rc_to_return{0};
+  };
+  struct EntryCtx {
+    EventLog* log;
+    int id;
+    int rc;
+  };
+  auto cb = [](void* raw, cudaStream_t stream, void* /*shared_out*/, int trigger) -> int {
+    auto* c = static_cast<EntryCtx*>(raw);
+    c->log->calls.push_back({c->id, stream, trigger});
+    return c->rc;
+  };
+
+  MoeSharedExpertBridge& bridge = controller_.SharedExpertBridge();
+  bridge.DropAll();
+  EXPECT_FALSE(bridge.HasPending());
+
+  const auto s1 = reinterpret_cast<cudaStream_t>(uintptr_t{0x100});
+  const auto s2 = reinterpret_cast<cudaStream_t>(uintptr_t{0x200});
+  const auto s3 = reinterpret_cast<cudaStream_t>(uintptr_t{0x300});
+  int buf_a = 0, buf_b = 0, buf_c = 0, buf_other = 0;
+
+  EventLog log;
+  EntryCtx ctx1{&log, 1, 0};
+  EntryCtx ctx2{&log, 2, 0};
+  EntryCtx ctx3{&log, 3, 7};
+
+  // Defer on s1, then replace on the same stream s1 -> previous entry (1) flushes with trigger=0 on s1.
+  EXPECT_EQ(bridge.Defer(s1, &buf_a, cb, &ctx1), 0);
+  EXPECT_TRUE(bridge.HasPending());
+  EXPECT_EQ(bridge.Defer(s1, &buf_b, cb, &ctx2), 0);
+  ASSERT_EQ(log.calls.size(), 1u);
+  EXPECT_EQ(log.calls[0].id, 1);
+  EXPECT_EQ(log.calls[0].stream, s1);
+  EXPECT_EQ(log.calls[0].trigger, 0);
+
+  // Defer an unrelated entry on s2, then consume &buf_b via y on s3 -> entry 2 runs on s3 with trigger=1, entry 3 stays.
+  EXPECT_EQ(bridge.Defer(s2, &buf_c, cb, &ctx3), 0);
+  EXPECT_EQ(bridge.Consume(s3, &buf_other, &buf_b), 0);
+  ASSERT_EQ(log.calls.size(), 2u);
+  EXPECT_EQ(log.calls[1].id, 2);
+  EXPECT_EQ(log.calls[1].stream, s3);
+  EXPECT_EQ(log.calls[1].trigger, 1);
+  EXPECT_TRUE(bridge.HasPending());
+
+  // FlushAll invokes remaining entry 3 on its own stream s2 with trigger=0 and propagates its non-zero error code.
+  EXPECT_EQ(bridge.FlushAll(), 7);
+  EXPECT_FALSE(bridge.HasPending());
+  ASSERT_EQ(log.calls.size(), 3u);
+  EXPECT_EQ(log.calls[2].id, 3);
+  EXPECT_EQ(log.calls[2].stream, s2);
+  EXPECT_EQ(log.calls[2].trigger, 0);
+
+  // DropAll clears pending entries without invoking callbacks.
+  EXPECT_EQ(bridge.Defer(s1, &buf_a, cb, &ctx1), 0);
+  bridge.DropAll();
+  EXPECT_FALSE(bridge.HasPending());
+  EXPECT_EQ(log.calls.size(), 3u);
+}
+
 }  // namespace test
 }  // namespace cuda
 }  // namespace onnxruntime
